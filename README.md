@@ -263,7 +263,7 @@ The installer validates every generated unit before synchronizing services. It e
 - **Config rejected:** use strict JSON and check the field/target named in the error. Unknown fields often indicate a typo. The existing applied installation stays in use.
 - **Port already in use:** stop any manually started process using it, or choose another port and reinstall. DSH Menu does not take over unrelated processes.
 - **Remote connection fails:** try `ssh YOUR_ALIAS` in a terminal and resolve authentication or host-key issues.
-- **Tunnel active but Open times out:** confirm remote DSH listens on the configured remote port. Tunnel logs contain SSH errors, not remote DSH logs.
+- **Tunnel active but Open times out:** confirm remote DSH listens on the configured remote port. Each tunnel start logs its local and remote ports; beyond that, tunnel logs contain SSH errors, not remote DSH logs.
 - **Remote login required:** authenticate using `dsh-webapp TARGET URL` as above.
 - **Local startup fails:** inspect Logs; restore the npm cache with `python3 install.py --prepare-dsh` if needed.
 - **Repeated failures:** fix the cause, then use `systemctl --user reset-failed dsh-tunnel-<ID>.service` or `dsh-local.service` before retrying.

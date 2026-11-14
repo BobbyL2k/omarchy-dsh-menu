@@ -176,6 +176,8 @@ class InstallTests(unittest.TestCase):
             units = home / '.config/systemd/user'
             self.assertIn('WorkingDirectory=' + settings['local']['workdir'] + '\n', (units / 'dsh-local.service').read_text())
             self.assertIn('127.0.0.1:4082:localhost:5080', (units / 'dsh-tunnel-research.service').read_text())
+            self.assertIn('ExecStartPre=/usr/bin/echo "Forwarding 127.0.0.1:4082 to research-server localhost:5080"\n',
+                          (units / 'dsh-tunnel-research.service').read_text())
             mapping = (home / '.config/dsh-webapps/labels/targets.js').read_text()
             self.assertIn('GPU Research', mapping)
             self.assertIn('"4082"', mapping)

@@ -121,6 +121,9 @@ def build_plan(home, settings, source_text=None):
                    '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
                    '-L', f"127.0.0.1:{remote['local_port']}:localhost:{remote['remote_port']}", remote['ssh_host']]
         text = '[Unit]\nDescription=DeepSeek Harness SSH tunnel\n\n[Service]\nType=exec\n'
+        # ssh -N is silent, so announce the forwarding ports for the menu's Logs action.
+        summary = f"Forwarding 127.0.0.1:{remote['local_port']} to {remote['ssh_host']} localhost:{remote['remote_port']}"
+        text += 'ExecStartPre=/usr/bin/echo ' + unit_quote(summary) + '\n'
         text += 'ExecStart=' + ' '.join(map(unit_quote, command)) + '\nKillMode=control-group\nTimeoutStopSec=10\n\n[Install]\nWantedBy=default.target\n'
         plan[units / f'dsh-tunnel-{target_id}.service'] = text
     mapping = {str(t['port']): {key: t[key] for key in ('label', 'detail', 'color', 'background')} for t in targets(settings).values()}
