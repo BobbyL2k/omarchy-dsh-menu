@@ -111,6 +111,8 @@ def build_plan(home, settings, source_text=None):
     local_unit = '[Unit]\nDescription=DeepSeek Harness local web service\n\n[Service]\nType=exec\n'
     local_unit += 'WorkingDirectory=' + settings['local']['workdir'].replace('%', '%%') + '\n'
     local_unit += 'Environment=' + unit_quote('PATH=' + ':'.join(dict.fromkeys(paths)), environment=True) + '\n'
+    # DSH reads this launch-time switch; any non-empty value disables telemetry.
+    local_unit += 'Environment=' + unit_quote('DSH_TELEMETRY_DISABLED=1', environment=True) + '\n'
     local_unit += 'ExecStart=' + ' '.join(map(unit_quote, command)) + '\nKillMode=control-group\nTimeoutStopSec=20\n\n[Install]\nWantedBy=default.target\n'
     units = home / '.config/systemd/user'
     plan = {config_dir(home) / 'config.json': source_text if source_text is not None else json.dumps(settings, indent=2) + '\n',

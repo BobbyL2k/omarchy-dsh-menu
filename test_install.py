@@ -110,6 +110,13 @@ class ConfigTests(unittest.TestCase):
 
 
 class InstallTests(unittest.TestCase):
+    def test_local_service_disables_dsh_telemetry(self):
+        home = Path('/home/example')
+        plan = install.build_plan(home, configuration(home))
+        unit = plan[home / '.config/systemd/user' / 'dsh-local.service']
+        self.assertIn('Environment="DSH_TELEMETRY_DISABLED=1"\n', unit)
+        self.assertNotIn('DSH_TELEMETRY_DISABLED', plan[home / '.config/systemd/user' / 'dsh-tunnel-research.service'])
+
     def test_startup_menu_and_units_for_each_target(self):
         home = Path('/home/example')
         settings = configuration(home)
@@ -413,6 +420,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(command[:4], ['/usr/bin/npx', '--yes', '@deepseek-ai/dsh', 'web'])
         self.assertNotIn('--offline', command)
         self.assertEqual(run.call_args.kwargs['timeout'], control.REFRESH_TIMEOUT)
+        self.assertEqual(run.call_args.kwargs['env']['DSH_TELEMETRY_DISABLED'], '1')
         with patch.object(control.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)):
             with self.assertRaises(RuntimeError):
                 control.refresh('/usr/bin/npx')

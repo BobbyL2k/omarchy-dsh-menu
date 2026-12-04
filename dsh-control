@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Desktop controls for configured local and remote DSH targets."""
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -107,9 +108,11 @@ def refresh(npx):
     # Unlike the service, this call is deliberately online: it repopulates the
     # npx cache the offline service later starts from. The package spec must
     # match ExecStart exactly, or npx fills a cache directory the service never
-    # reads. Output is captured so it never reaches notifications.
+    # reads. Output is captured so it never reaches notifications. The launch
+    # environment matches the service's privacy setting.
+    environment = {**os.environ, "DSH_TELEMETRY_DISABLED": "1"}
     result = subprocess.run([npx, "--yes", "@deepseek-ai/dsh", "web", "--help"], capture_output=True, text=True,
-                            timeout=REFRESH_TIMEOUT)
+                            timeout=REFRESH_TIMEOUT, env=environment)
     if result.returncode != 0:
         raise RuntimeError("Fetching the latest DSH failed. The service was left on its previous version; check Logs.")
 

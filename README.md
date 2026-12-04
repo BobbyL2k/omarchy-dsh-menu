@@ -93,6 +93,8 @@ The only configuration file you edit is **`~/.config/dsh-menu/config.json`**. It
 
 The local service is always present. Omitting `remotes`, or setting it to `{}`, gives a local-only menu.
 
+The local unit always starts DSH with `DSH_TELEMETRY_DISABLED=1`, and the **Update DSH** action performs its package fetch with the same setting. This is fixed behavior, not a configuration field.
+
 ### Remote targets
 
 The key under `remotes` is the target's **stable ID**. It is used in commands, menu IDs, and service names. Use lowercase letters, digits, and hyphens, starting with a letter; maximum length is 48 characters. `local` is reserved.
