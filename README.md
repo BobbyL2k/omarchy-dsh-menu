@@ -2,7 +2,7 @@
 
 Desktop controls for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness): manage a local DSH service and SSH tunnels to any number of remote instances, then open each connection in a named app window.
 
-Each target gets **Open webapp**, **Start**, **Stop**, **Logs**, and login startup controls; the local target also gets **Update DSH**. Persistent colored headers and window-title prefixes identify the connection, including during navigation and session changes.
+Each target gets **Open webapp**, **Start**, **Stop**, **Logs**, and login startup controls; remote targets also get **Enter login token**, and the local target gets **Update DSH**. Persistent colored headers and window-title prefixes identify the connection, including during navigation and session changes.
 
 ## Requirements
 
@@ -10,6 +10,7 @@ Each target gets **Open webapp**, **Start**, **Stop**, **Logs**, and login start
 - Python 3.9 or newer; only the standard library is used.
 - Node.js/npm (`node` and `npx`), Chromium, OpenSSH, user systemd, `systemd-analyze`, the journal, and `notify-send`.
 - For remote targets: SSH key/agent authentication and DSH already running on each server.
+- Optional: `zenity`, for the remote **Enter login token** dialog from the menu. The installer does not require it; without it, or without a graphical session, `dsh-control TARGET login` reads the token from a terminal instead.
 
 The installer checks dependencies. DSH's own setup and model/provider credentials are separate. Dependencies are not vendored in this repository.
 
@@ -50,7 +51,7 @@ DeepSeek Harness
 └── Research
 ```
 
-Each submenu contains the same controls. With no config file, the installer creates a local-only configuration. Installed files are independent copies, so the checkout can be moved afterward.
+Each submenu contains the same controls; remote submenus add **Enter login token** and the Local submenu adds **Update DSH**. With no config file, the installer creates a local-only configuration. Installed files are independent copies, so the checkout can be moved afterward.
 
 ## Configuration
 
@@ -190,6 +191,7 @@ An earlier managed tunnel unit is adopted from the existing app menu, backed up,
 | Start | Starts local DSH | Starts only that target's tunnel |
 | Stop | Stops local DSH and its child processes | Stops only that target's tunnel |
 | Logs | Opens local DSH logs | Opens that target's SSH tunnel logs |
+| Enter login token (remote only) | Not offered; the local login URL comes from the service journal | Starts the tunnel if needed, asks for the DSH login token in a secret entry dialog, verifies it against the target, and opens the authenticated app window |
 | Update DSH (local only) | Stops the service, fetches the newest DSH into the npm cache, and restarts; notifies the old → new version | Not offered; remote DSH updates on its own host |
 | Enable/Disable at login | Controls local service autostart | Controls tunnel autostart |
 
@@ -205,6 +207,7 @@ Press **Win + Enter** if the menu is unavailable. Use the configured target ID:
 dsh-control local open
 dsh-control development start
 dsh-control research open
+dsh-control research login
 dsh-control research status
 dsh-control research logs
 dsh-control research stop
@@ -213,7 +216,7 @@ dsh-control research disable
 dsh-control local update
 ```
 
-Supported actions are `open`, `start`, `stop`, `status`, `logs`, `enable`, `disable`, and — for the local target only — `update`. Running a command without valid arguments prints the available target IDs. Press **Ctrl + C** to stop watching logs. Logs can contain private DSH login URLs.
+Supported actions are `open`, `start`, `stop`, `login`, `status`, `logs`, `enable`, `disable`, and — for the local target only — `update`. `login` applies to remote targets only; it prompts for the token in a `zenity` dialog when one is available and otherwise reads it from the terminal. Running a command without valid arguments prints the available target IDs. Press **Ctrl + C** to stop watching logs. Logs can contain private DSH login URLs.
 
 ### Updating local DSH
 
@@ -225,22 +228,20 @@ The local Open action retrieves its DSH login URL from the service journal. All 
 
 On first launch, existing DSH login cookies for `localhost` and `127.0.0.1` are imported from Chromium's default profile. Other sites' cookies and browsing history are not imported. Remote targets may each require their own login.
 
-For a remote that needs authentication, get the login URL printed by DSH on that server. Replace its host/port with the target's local tunnel address, keeping the token, then open it in the dedicated profile:
+For a remote, the normal route is its submenu's **Enter login token**: it starts the tunnel if needed, opens a secret entry dialog (install `zenity` for the menu route; from a terminal the prompt is a hidden read), checks the token against that target before opening anything, and then opens the authenticated window. A token is per DSH process, so after a remote DSH restarts, copy its newly printed login token and run the row again — nothing is stored between attempts.
+
+The terminal equivalent takes the token (or the full login URL) directly:
 
 ```bash
 dsh-control research start
-dsh-webapp research 'http://localhost:3082/?token=YOUR_REMOTE_DSH_LOGIN_TOKEN'
-```
-
-Alternatively, pass just the token; the launcher builds a login URL using `localhost` and the target's configured local port, URL-encoding the token:
-
-```bash
 dsh-webapp research 'YOUR_REMOTE_DSH_LOGIN_TOKEN'
 ```
 
-Both forms use the same persistent browser profile. `dsh-webapp` does not start the service or tunnel; start it with `dsh-control TARGET start` first. Full URLs must still match the target's local port and use `localhost` or `127.0.0.1`.
+A pasted login URL may be copied verbatim from the remote machine, including its own host and port — for example `http://127.0.0.1:3080/?token=YOUR_REMOTE_DSH_LOGIN_TOKEN`. When the input carries a `token` parameter, only the token is used; its host, port, and scheme are discarded and the window opens at the target's configured local port. A full URL without a token must still match the target's local port and use `localhost` or `127.0.0.1`. Tokens and full URLs land on the same origin **Open webapp** uses, so the login cookie is reused by later opens.
 
-Use the configured target ID and local port. Login URLs are private. Later Open actions reuse the browser session. Reassigning a port to a different server may require authentication again.
+Both forms use the same persistent browser profile. `dsh-webapp` does not start the service or tunnel; start it with `dsh-control TARGET start` first.
+
+Use the configured target ID and local port. Login URLs are private; the menu and helpers never print a token in a notification or error. Later Open actions reuse the browser session. Reassigning a port to a different server may require authentication again.
 
 ## Installed files
 
@@ -266,7 +267,7 @@ The installer validates every generated unit before synchronizing services. It e
 - **Port already in use:** stop any manually started process using it, or choose another port and reinstall. DSH Menu does not take over unrelated processes.
 - **Remote connection fails:** try `ssh YOUR_ALIAS` in a terminal and resolve authentication or host-key issues.
 - **Tunnel active but Open times out:** confirm remote DSH listens on the configured remote port. Each tunnel start logs its local and remote ports; beyond that, tunnel logs contain SSH errors, not remote DSH logs.
-- **Remote login required:** authenticate using `dsh-webapp TARGET URL` as above.
+- **Remote login required:** use that submenu's **Enter login token** with the login token DSH printed on that server, or `dsh-control TARGET login` in a terminal.
 - **Local startup fails:** inspect Logs; restore the npm cache with `python3 install.py --prepare-dsh` if needed.
 - **Repeated failures:** fix the cause, then use `systemctl --user reset-failed dsh-tunnel-<ID>.service` or `dsh-local.service` before retrying.
 - **Menu unavailable:** use the terminal controls. If the desktop shell is unresponsive, run `omarchy restart shell`.

@@ -6,7 +6,7 @@ from pathlib import Path
 import shlex
 import sqlite3
 import sys
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from dsh_config import load_runtime, targets
 
@@ -46,18 +46,54 @@ def seed_login(profile):
     marker.touch(mode=0o600)
 
 
+def _reduced_login_url(value, port):
+    """Reduce an accepted token-or-URL input to the target's authenticated URL.
+
+    Returns None when the input must be rejected (AUTH-003). Duplicated as a
+    private mirror in dsh-control: the two are separate scripts installed to
+    ~/.local/bin, and dsh_config.py is the shared schema module, so a tiny
+    duplication was preferred over a new shared import (AUTH-003).
+    """
+    if value.startswith('//') or '://' in value or urlsplit(value).scheme:
+        parsed = urlsplit(value)
+        # Rejections are unchanged (AUTH-003): non-http scheme (also covers
+        # schemeless //host), userinfo, and non-loopback hosts.
+        if parsed.scheme != "http" or parsed.username or parsed.password:
+            return None
+        if parsed.hostname not in ("localhost", "127.0.0.1"):
+            return None
+        # keep_blank_values so '?token=' counts as a credential attempt and is
+        # rejected below, not silently treated as a tokenless navigation URL.
+        tokens = parse_qs(parsed.query, keep_blank_values=True).get('token')
+        if tokens:
+            # D-001: a pasted login URL is a credential; its host and port
+            # come from wherever DSH printed them and are discarded noise,
+            # so only the token survives onto the target's own origin. The
+            # whitespace guard re-applies to the decoded value: percent or
+            # plus escapes must not smuggle a newline into the launched argv.
+            token = tokens[0]
+            if not token or any(character.isspace() or ord(character) < 32 or ord(character) == 127
+                                for character in token):
+                return None
+            return f"http://localhost:{port}/?" + urlencode({'token': token})
+        if parsed.port != port:
+            return None
+        return value  # A plain no-token URL is navigation, not a credential:
+                      # it must already point at this target's listener (UI-003).
+    # Bare token, used as typed (AUTH-003).
+    return f"http://localhost:{port}/?" + urlencode({'token': value})
+
+
 def main():
     available = targets(load_runtime())
     if len(sys.argv) != 3 or sys.argv[1] not in available:
         raise SystemExit("Usage: dsh-webapp TARGET URL_OR_TOKEN. Targets: " + ", ".join(available))
     target, url = sys.argv[1:]
+    # Guard every form: a token must never carry whitespace or control characters.
     if not url or any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in url):
         raise SystemExit("Provide a nonempty URL or token without whitespace or control characters.")
-    if '://' not in url and not urlsplit(url).scheme and not url.startswith('//'):
-        url = f"http://localhost:{available[target]['port']}/?" + urlencode({'token': url})
-    parsed = urlsplit(url)
-    if (parsed.scheme != "http" or parsed.hostname not in ("localhost", "127.0.0.1")
-            or parsed.port != available[target]['port'] or parsed.username or parsed.password):
+    url = _reduced_login_url(url, available[target]['port'])
+    if url is None:
         raise SystemExit("The webapp URL does not match its DSH target.")
     home = Path.home()
     profile = home / ".local/share/dsh-webapps"

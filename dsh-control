@@ -1,14 +1,17 @@
 #!/usr/bin/python3
 """Desktop controls for configured local and remote DSH targets."""
+import getpass
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from dsh_config import load_runtime, targets
@@ -50,6 +53,122 @@ def ready(port):
 def notify(message, failed=False):
     subprocess.run(["notify-send", "-a", "DeepSeek Harness", "-u",
                     "critical" if failed else "normal", "DeepSeek Harness", message], check=False)
+
+
+def _reduced_token(value):
+    """Reduce an entered token-or-login-URL to a bare token.
+
+    Returns None when the input must be rejected (AUTH-003). This mirrors
+    _reduced_login_url in dsh-webapp: the two are separate scripts installed
+    side by side in ~/.local/bin and dsh_config.py is the shared schema
+    module, so a tiny duplication was chosen over a new shared import
+    (AUTH-003). dsh-control only needs the token; dsh-webapp rebuilds the
+    URL from it on the target's own origin.
+    """
+    if not value or any(character.isspace() or ord(character) < 32 or ord(character) == 127
+                        for character in value):
+        # A token must never carry whitespace or control characters (AUTH-003).
+        return None
+    if value.startswith('//') or '://' in value or urllib.parse.urlsplit(value).scheme:
+        parsed = urllib.parse.urlsplit(value)
+        if parsed.scheme != "http" or parsed.username or parsed.password:
+            return None
+        if parsed.hostname not in ("localhost", "127.0.0.1"):
+            return None
+        tokens = urllib.parse.parse_qs(parsed.query).get('token')
+        if not tokens or not tokens[0]:
+            # No token parameter: this is a plain navigation URL, which carries
+            # no credential here. Launching without a token would defeat the
+            # point of login, so refuse the safer way (AUTH-003).
+            return None
+        value = tokens[0]
+    if not value or any(character.isspace() or ord(character) < 32 or ord(character) == 127
+                        for character in value):
+        # Re-check the decoded value: escapes must not smuggle a newline (AUTH-003).
+        return None
+    return value
+
+
+def _token_accepted(port, token):
+    """One loopback probe of the target with the token; returns the HTTP status.
+
+    Redirects are not followed so a successful 303 surfaces as 303 (AUTH-005a).
+    The response body is never read (AUTH-005a).
+    """
+    url = f"http://127.0.0.1:{port}/?" + urllib.parse.urlencode({'token': token})
+    request = urllib.request.Request(url, method="GET")
+
+    class _NoRedirects(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirects)
+    try:
+        with opener.open(request, timeout=5) as response:
+            return response.status
+    except urllib.error.HTTPError as exc:
+        # A non-followed redirect arrives here as HTTPError; report its code.
+        return exc.code
+
+
+def _prompt_for_token(label):
+    """Ask for the login secret without a controlling terminal (AUTH-004, D-003).
+
+    Returns the raw entry, or None on cancel/unavailable. The token is never
+    placed in an argv list, only carried in memory (SEC-003).
+    """
+    prompt = f"Enter the DSH login token (or full login URL) for {label}"
+    # AUTH-004/D-003: a missing display makes zenity unusable, not cancelled;
+    # this zenity exits 1 on display failure, indistinguishable from Cancel, so
+    # decide BEFORE spawning. Without a graphical session, count it absent.
+    if shutil.which("zenity") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        # Zenity reads its labels from argv, never the secret itself (SEC-003).
+        # With a display confirmed above, a nonzero exit is Cancel (AUTH-002).
+        result = subprocess.run(["zenity", "--entry", "--hide-text", "--title", "DeepSeek Harness", "--text", prompt],
+                                capture_output=True, text=True)
+        return result.stdout.strip() if result.returncode == 0 else None
+    if sys.stdin.isatty():
+        return getpass.getpass(prompt + ": ")
+    raise RuntimeError("No way to prompt for a login token: zenity is unavailable (not installed or no graphical session) and this command has no terminal. "
+                       "Run dsh-control TARGET login from a terminal, or install zenity for menu use.")
+
+
+def login(target):
+    target_config = configured_targets()[target]
+    label, port = target_config['label'], target_config['port']
+    # Bring the tunnel up before spending a login attempt on a dead port (AUTH-002).
+    start(target)
+    entered = _prompt_for_token(label)
+    if entered is None or not entered.strip():
+        # Cancel is a clean outcome, not an error (AUTH-002).
+        notify("Login cancelled.")
+        return
+    token = _reduced_token(entered.strip())
+    if token is None:
+        # Message names no input text: SEC-003.
+        notify("That does not look like a DSH login token. Enter login token again.", failed=True)
+        return
+    try:
+        status = _token_accepted(port, token)
+    except (urllib.error.URLError, OSError):
+        # The tunnel was confirmed up moments ago; a dead listener is a reach
+        # problem, not a token problem (AUTH-005a). No exception text is echoed
+        # (SEC-003).
+        notify(f"Could not reach DSH on {label} (port {port}). Check the tunnel and Logs.", failed=True)
+        return
+    if status // 100 == 3:
+        # 303 with Set-Cookie is DSH's accepted-token answer (AUTH-005a, live
+        # check 2026-12-06); the token is reusable, so this probe spends nothing.
+        subprocess.Popen([str(Path.home() / ".local/bin/dsh-webapp"), target, token], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        notify(f"{label} login opened.")
+        return
+    if status == 401:
+        notify(f"{label}: DSH rejected the token. If that DSH restarted, copy its new login token and try again.", failed=True)
+        return
+    # Anything else (a 200 that set no cookie, a 4xx/5xx) is not the accepted
+    # login answer; only 3xx opens a window — the safer reading (AUTH-005a).
+    notify(f"Could not reach DSH on {label} (port {port}). Check the tunnel and Logs.", failed=True)
 
 
 def start(target):
@@ -142,13 +261,19 @@ def update(npx, home=None):
 
 def main():
     available = configured_targets()
-    if len(sys.argv) != 3 or sys.argv[1] not in available or sys.argv[2] not in ("start", "stop", "open", "logs", "status", "enable", "disable", "update"):
-        raise RuntimeError("Usage: dsh-control TARGET {start|stop|open|logs|status|enable|disable|update}. Targets: " + ", ".join(available))
+    if len(sys.argv) != 3 or sys.argv[1] not in available or sys.argv[2] not in ("start", "stop", "open", "login", "logs", "status", "enable", "disable", "update"):
+        raise RuntimeError("Usage: dsh-control TARGET {start|stop|open|login|logs|status|enable|disable|update}. Targets: " + ", ".join(available))
     target, action = sys.argv[1:]
     target_config = configured_targets()[target]
     unit, port = target_config["unit"], target_config["port"]
     if action == "status":
         print("running" if active(unit) else "stopped")
+    elif action == "login":
+        # Belt-and-braces: the menu never offers this row for local, whose
+        # login URL comes from the journal (AUTH-006, D-005).
+        if target == "local":
+            raise RuntimeError("The local DSH needs no login token here. Use Open webapp; it takes its authenticated URL from the service journal.")
+        login(target)
     elif action == "logs":
         run("omarchy-launch-terminal", "journalctl", "--user", "-u", unit, "-n", "60", "-f")
     elif action == "update":

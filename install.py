@@ -91,6 +91,10 @@ def menu_entries(home, settings):
         if target_id == 'local':
             # Only the local DSH install is managed here; remotes update on their own hosts.
             entries['dsh.local.update'] = {'label': 'Update DSH', 'action': f'{control} local update'}
+        else:
+            # AUTH-001/D-005: remotes only; local logs in via its journal URL
+            # (AUTH-006). Text-only row like its siblings, no icon (D-006).
+            entries[f'dsh.{target_id}.login'] = {'label': 'Enter login token', 'action': f'{control} {target_id} login'}
         enabled = f"systemctl --user is-enabled --quiet {target['unit']}"
         entries[f'dsh.{target_id}.enable'] = {'label': 'Enable at login', 'when': f'! {enabled}',
                                                 'action': f'{control} {target_id} enable'}
