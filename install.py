@@ -95,6 +95,12 @@ def menu_entries(home, settings):
             # AUTH-001/D-005: remotes only; local logs in via its journal URL
             # (AUTH-006). Text-only row like its siblings, no icon (D-006).
             entries[f'dsh.{target_id}.login'] = {'label': 'Enter login token', 'action': f'{control} {target_id} login'}
+            if target.get('service'):
+                # SVC-003/D-010: explicit service rows appear only when the
+                # remote opts in via dsh_service; Stop/Logs above stay
+                # tunnel-scoped. Text-only rows like their siblings (D-006).
+                entries[f'dsh.{target_id}.stop-service'] = {'label': 'Stop DSH service', 'action': f'{control} {target_id} stop-service'}
+                entries[f'dsh.{target_id}.service-logs'] = {'label': 'Service logs', 'action': f'{control} {target_id} service-logs'}
         enabled = f"systemctl --user is-enabled --quiet {target['unit']}"
         entries[f'dsh.{target_id}.enable'] = {'label': 'Enable at login', 'when': f'! {enabled}',
                                                 'action': f'{control} {target_id} enable'}

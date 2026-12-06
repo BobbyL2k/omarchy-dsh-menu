@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -111,6 +112,160 @@ def _token_accepted(port, token):
         return exc.code
 
 
+def _ssh(ssh_host, argv, timeout=30):
+    """One SSH exec of an argv list, quoted into a login-shell script (SEC-005).
+
+    ONE exec primitive for every remote command: each argv element goes
+    through shlex.quote and the joined script runs under `bash -lc` (login
+    shell so nvm/mise PATHs resolve; SVC-002). BatchMode + ConnectTimeout and
+    the exec timeout keep a hung session from freezing a menu action
+    (SEC-005). An ssh-level failure (exit 255) raises like a timeout; remote
+    command statuses below 255 are returned for callers to interpret. Every
+    failure surfaces as one actionable message naming only the host — the
+    label equals the host at this layer, and raw remote stderr is never
+    echoed (SEC-005).
+    """
+    script = " ".join(shlex.quote(argument) for argument in argv)
+    command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh_host, "bash -lc " + shlex.quote(script)]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    except (subprocess.SubprocessError, OSError):
+        result = None
+    # SVC-002 demands SSH failure read differently from a missing
+    # prerequisite; 255 is OpenSSH's OWN exit code (connect refused, host
+    # down, auth failure — BatchMode fails auth fast). The ambiguity is safe
+    # here: none of the argv lists this project runs (systemctl, loginctl,
+    # id, journalctl, the npx probe) can return 255, so it never carries a
+    # remote command's meaning (SEC-005).
+    if result is None or result.returncode == 255:
+        raise RuntimeError(f"Cannot reach {ssh_host} over SSH. Check the SSH alias, key authentication, and that the host is online.") from None
+    return result
+
+
+def _service_active(ssh_host, unit):
+    """True when the transient remote unit is active (SVC-002 short-circuit).
+
+    The host doubles as the label for reach messages (brief signature): SEC-005
+    allows nothing beyond host/label there anyway.
+    """
+    return _ssh(ssh_host, ["systemctl", "--user", "is-active", "--quiet", unit]).returncode == 0
+
+
+def _ensure_linger(label, ssh_host):
+    """Make sure the remote user's manager survives logout; never sudo (SVC-002).
+
+    Linger lets the transient --user service keep running after this SSH
+    session closes. On a polkit refusal we hand the user the exact remote
+    command instead of escalating silently.
+    """
+    # SEC-005: `$(id -un)` can travel only as data, so the username is
+    # resolved with a real argv round-trip and used verbatim after (brief
+    # allows fetching it once).
+    manual = (f"{label} needs lingering enabled so its DSH service survives logout. "
+              f"Run this on {ssh_host}: loginctl enable-linger $(whoami)")
+    user = _ssh(ssh_host, ["id", "-un"]).stdout.strip()
+    if not user:
+        raise RuntimeError(manual)
+    if "Linger=yes" in _ssh(ssh_host, ["loginctl", "show-user", user, "-p", "Linger"]).stdout:
+        return
+    if _ssh(ssh_host, ["loginctl", "enable-linger", user]).returncode != 0:
+        raise RuntimeError(manual)
+
+
+def _service_start(label, ssh_host, service, unit):
+    """Idempotent transient service start in SVC-002/D-009 order.
+
+    probe npx -> capture login-shell PATH -> linger -> is-active
+    short-circuit -> stop (clears failed/not-found residue, result ignored)
+    -> fresh systemd-run rendered from local config (D-009: a transient run
+    can never go stale).
+    """
+    npx = _ssh(ssh_host, ["bash", "-lc", "command -v npx"]).stdout.strip()
+    if not npx:
+        # Says what was probed and where, and never echoes remote stderr
+        # (SEC-005, SVC-002 "distinct, actionable messages").
+        raise RuntimeError(f"npx was not found on {label} ({ssh_host}) in a login shell. Install Node.js/npm there, or override dsh_service.command for this target.")
+    # The service environment is not a login shell, so hand it the PATH that
+    # resolved npx (D-009); printf %s keeps it byte-exact.
+    path = _ssh(ssh_host, ["bash", "-lc", 'printf %s "$PATH"']).stdout.strip()
+    _ensure_linger(label, ssh_host)
+    if _service_active(ssh_host, unit):
+        # A second Start never spawns a duplicate (SVC-002).
+        return
+    # Residue clear: a previous crash-loop or LoadState=not-found is just
+    # another residue case; its result is deliberately ignored (D-009).
+    _ssh(ssh_host, ["systemctl", "--user", "stop", unit])
+    # --unit takes the bare name; the .service suffix is implied.
+    argv = ["systemd-run", "--user", "--unit=" + unit.removesuffix(".service"), "--collect",
+            f"--description=DeepSeek Harness ({label})",
+            "--property=Restart=on-failure", "--property=RestartSec=5s", "--property=KillMode=control-group",
+            "--setenv=PATH=" + path]
+    for name, value in service['env'].items():
+        argv.append("--setenv=" + name + "=" + value)
+    if service['workdir']:
+        argv.append("--working-directory=" + service['workdir'])
+    # Command argv are separate list elements, so every one is quoted as data
+    # by _ssh — config values never interpolate into a shell string (SEC-005).
+    argv += service['command']
+    started = _ssh(ssh_host, argv)
+    if started.returncode != 0:
+        raise RuntimeError(f"Could not start the DSH service on {label} ({ssh_host}) with systemd-run. Check Service logs.")
+
+
+def _journal_token(ssh_host, unit):
+    """Fresh login token from the managed service's journal; None when absent.
+
+    Remote twin of local_url()'s scrape (SVC-004/LOCAL-002): last matching
+    `dsh web:` line that carries a token query parameter. The host doubles as
+    the label for reach messages; the token itself is returned in memory
+    only — never notified, logged, or echoed (SEC-005).
+    """
+    logs = _ssh(ssh_host, ["journalctl", "--user", "-u", unit, "-n", "200", "--no-pager", "-o", "cat"]).stdout
+    token = None
+    for line in logs.splitlines():
+        match = re.search(r"dsh web: http://(?:localhost|127\.0\.0\.1):\d+/\S*[?&]token=([^\s&]+)", line)
+        if match:
+            token = match.group(1)
+    return token
+
+
+def _managed_service(target, target_config):
+    """(unit, service) for a managed remote; refuse anything else (SVC-003)."""
+    service = target_config.get('service')
+    if target == 'local' or service is None:
+        raise RuntimeError("This target has no managed DSH service.")
+    return service['unit'], service
+
+
+def stop_service(target):
+    """Explicit service stop over SSH — never reached by tunnel `stop` (D-010)."""
+    target_config = configured_targets()[target]
+    unit, _ = _managed_service(target, target_config)
+    result = _ssh(target_config['ssh_host'], ["systemctl", "--user", "stop", unit])
+    if result.returncode != 0:
+        # Message names host/label only; remote stderr stays unread (SEC-005).
+        raise RuntimeError(f"Could not stop the DSH service on {target_config['label']} ({target_config['ssh_host']}). Check Service logs.")
+    notify(f"{target_config['label']} DSH service stopped.")
+
+
+def service_logs(target):
+    """Terminal following the transient unit's journal (SVC-003).
+
+    Mirrors the tunnel `logs` launch. `ssh -t` gets the journalctl command as
+    ONE joined argv element, deliberately NOT shell-quoted as a whole: ssh
+    joins its command argv and sends the text verbatim to the remote shell,
+    which tokenizes it there. An outer shlex.quote would ship literal quote
+    characters and make the remote see one giant command name (observed live
+    2026-12-06). The inner per-argument shlex.quote stays — it protects the
+    remote-side tokenization if a unit name ever carried metacharacters.
+    """
+    target_config = configured_targets()[target]
+    unit, _ = _managed_service(target, target_config)
+    remote = " ".join(shlex.quote(argument) for argument in
+                      ["journalctl", "--user", "-u", unit, "-n", "100", "--no-pager", "-f", "-o", "cat"])
+    run("omarchy-launch-terminal", "ssh", "-t", target_config['ssh_host'], remote)
+
+
 def _prompt_for_token(label):
     """Ask for the login secret without a controlling terminal (AUTH-004, D-003).
 
@@ -174,6 +329,12 @@ def login(target):
 def start(target):
     target_config = configured_targets()[target]
     unit, port = target_config["unit"], target_config["port"]
+    # SVC-002/D-010 cascade: on a managed remote one menu Start brings the
+    # DSH service up FIRST, then runs today's unchanged tunnel flow below.
+    # Unmanaged remotes and local skip this block byte-identically.
+    if target != "local" and target_config.get("service") is not None:
+        _service_start(target_config["label"], target_config["ssh_host"], target_config["service"],
+                       target_config["service"]["unit"])
     if not active(unit):
         if listening(port):
             raise RuntimeError(f"Port {port} is already in use outside {unit}. Stop the manually started service or tunnel first.")
@@ -261,13 +422,20 @@ def update(npx, home=None):
 
 def main():
     available = configured_targets()
-    if len(sys.argv) != 3 or sys.argv[1] not in available or sys.argv[2] not in ("start", "stop", "open", "login", "logs", "status", "enable", "disable", "update"):
-        raise RuntimeError("Usage: dsh-control TARGET {start|stop|open|login|logs|status|enable|disable|update}. Targets: " + ", ".join(available))
+    actions = ("start", "stop", "open", "login", "logs", "stop-service", "service-logs", "status", "enable", "disable", "update")
+    if len(sys.argv) != 3 or sys.argv[1] not in available or sys.argv[2] not in actions:
+        raise RuntimeError("Usage: dsh-control TARGET {start|stop|open|login|logs|stop-service|service-logs|status|enable|disable|update}. Targets: " + ", ".join(available))
     target, action = sys.argv[1:]
     target_config = configured_targets()[target]
     unit, port = target_config["unit"], target_config["port"]
     if action == "status":
         print("running" if active(unit) else "stopped")
+    elif action == "stop-service":
+        # Own explicit rows; the tunnel-scoped actions below never touch the
+        # service (SVC-003, D-010).
+        stop_service(target)
+    elif action == "service-logs":
+        service_logs(target)
     elif action == "login":
         # Belt-and-braces: the menu never offers this row for local, whose
         # login URL comes from the journal (AUTH-006, D-005).
@@ -290,6 +458,17 @@ def main():
         start(target)
         if action == "open":
             url = local_url() if target == "local" else f"http://localhost:{port}/"
+            # SVC-004: a managed remote's own journal holds the fresh login
+            # token, so capture it and hand dsh-webapp the bare token (the
+            # 003 reduction path). Service started before this feature, or a
+            # rotated journal → None → fall back to today's plain URL and let
+            # the cookie or a 401 do its thing. The token never enters a
+            # notification or log line (SEC-005).
+            service = None if target == "local" else target_config.get("service")
+            if service is not None:
+                token = _journal_token(target_config["ssh_host"], service["unit"])
+                if token:
+                    url = token
             subprocess.Popen([str(Path.home() / ".local/bin/dsh-webapp"), target, url], start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:

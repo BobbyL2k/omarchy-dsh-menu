@@ -15,9 +15,12 @@ from dsh_config import config_dir, load_runtime, normalize, read_json, targets
 
 
 def configuration(home):
+    # `research` opts into a managed DSH service (workdir only, so the
+    # SVC-001 default command/env apply); `development` stays unmanaged.
     return normalize({'npx': '/usr/bin/true', 'local': {'port': 4080, 'workdir': str(home / 'Projects')},
         'remotes': {'development': {'label': 'Development', 'ssh_host': 'dev-server', 'local_port': 4081},
-                    'research': {'label': 'GPU Research', 'ssh_host': 'research-server', 'local_port': 4082, 'remote_port': 5080}}}, home)
+                    'research': {'label': 'GPU Research', 'ssh_host': 'research-server', 'local_port': 4082, 'remote_port': 5080,
+                                 'dsh_service': {'workdir': '/srv/research'}}}}, home)
 
 
 class Manager:
@@ -91,6 +94,47 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalize({'npx': False})
 
+    def test_dsh_service_block_validation_defaults_and_exposure(self):
+        """SVC-001/TEST-003 — the optional block validates, defaults, and reaches targets()."""
+        home = Path('/home/example')
+        # Absent -> unmanaged; targets() exposes None and no fixed key breaks.
+        settings = configuration(home)
+        self.assertIsNone(targets(settings)['development']['service'])
+        self.assertIsNone(targets(settings)['local']['service'])
+        # Defaulted command carries the remote's own remote_port (5080) and
+        # the telemetry env ships ONLY with the defaulted command (SVC-001).
+        service = targets(settings)['research']['service']
+        self.assertEqual(service['command'], ['npx', '--offline', '--yes', '@deepseek-ai/dsh', 'web',
+                                              '--host', '127.0.0.1', '--port', '5080', '--no-open'])
+        self.assertEqual(service['env'], {'DSH_TELEMETRY_DISABLED': '1'})
+        self.assertEqual(service['workdir'], '/srv/research')
+        self.assertEqual(service['unit'], 'dsh-research.service')
+        # Explicit command -> env defaults to {} (the user's command may set
+        # its own environment); workdir absent -> None.
+        explicit = normalize({'remotes': {'lab': {'ssh_host': 'h', 'local_port': 4090, 'dsh_service':
+                                                  {'command': ['my-dsh', 'web', '--port', '4321']}}}}, home)
+        block = targets(explicit)['lab']['service']
+        self.assertEqual(block['command'], ['my-dsh', 'web', '--port', '4321'])
+        self.assertEqual(block['env'], {})
+        self.assertIsNone(block['workdir'])
+        # An explicit empty env object is accepted and kept.
+        kept = normalize({'remotes': {'lab': {'ssh_host': 'h', 'local_port': 4090, 'dsh_service':
+                                              {'command': ['x'], 'env': {'A': 'b'}}}}}, home)
+        self.assertEqual(targets(kept)['lab']['service']['env'], {'A': 'b'})
+        # Bad types / unknown keys are rejected naming the remote and key.
+        # (An EMPTY block is valid: all keys are optional -> SVC-001 defaults.)
+        for bad in ({'dsh_service': 'npx web'}, {'dsh_service': []},
+                    {'dsh_service': {'command': []}}, {'dsh_service': {'command': ['x', '  ']}},
+                    {'dsh_service': {'command': 'x'}}, {'dsh_service': {'command': ['x'], 'env': {'A': 1}}},
+                    {'dsh_service': {'command': ['x'], 'env': []}},
+                    {'dsh_service': {'workdir': 'relative/path'}}, {'dsh_service': {'cmd': ['x']}},
+                    {'dsh_service': {'command': ['x'], 'Unit': 'evil'}}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                normalize({'remotes': {'lab': {'ssh_host': 'h', 'local_port': 4090, **bad}}}, home)
+        # Round-tripping normalized settings (the runtime.json reload path)
+        # keeps the block, so load_runtime needs no fixed-key assumptions.
+        self.assertEqual(normalize(settings, home), settings)
+
     def test_duplicate_config_keys_are_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'config.json'
@@ -151,20 +195,32 @@ class InstallTests(unittest.TestCase):
         self.assertNotIn('dsh.local.login', entries)
         self.assertEqual(sorted(key for key in entries if key.endswith('.login')),
                          ['dsh.development.login', 'dsh.research.login'])
+        # SVC-003/TEST-003: the two service rows exist only on the managed
+        # remote (research), never on an unmanaged remote or local.
+        self.assertEqual([key for key in entries if key.startswith('dsh.development.')
+                          and (key.endswith('.stop-service') or key.endswith('.service-logs'))], [])
+        self.assertEqual([key for key in entries if key.startswith('dsh.local.')
+                          and (key.endswith('.stop-service') or key.endswith('.service-logs'))], [])
         # Whole remote submenu, so a silent extra field on the new row is caught.
         control = '/home/example/.local/bin/dsh-control'
         self.assertEqual([key for key in entries if key.startswith('dsh.research.')],
                          ['dsh.research.open', 'dsh.research.start', 'dsh.research.stop', 'dsh.research.logs',
-                          'dsh.research.login', 'dsh.research.enable', 'dsh.research.disable'])
+                          'dsh.research.login', 'dsh.research.stop-service', 'dsh.research.service-logs',
+                          'dsh.research.enable', 'dsh.research.disable'])
         self.assertEqual({key: entries[key] for key in ('dsh.research', 'dsh.research.open', 'dsh.research.start',
-                                                        'dsh.research.stop', 'dsh.research.logs', 'dsh.research.login')},
+                                                        'dsh.research.stop', 'dsh.research.logs', 'dsh.research.login',
+                                                        'dsh.research.stop-service', 'dsh.research.service-logs')},
                          {'dsh.research': {'label': 'GPU Research',
                                            'checked': 'systemctl --user is-active --quiet dsh-tunnel-research.service'},
                           'dsh.research.open': {'label': 'Open webapp', 'action': f'{control} research open'},
                           'dsh.research.start': {'label': 'Start tunnel', 'action': f'{control} research start'},
                           'dsh.research.stop': {'label': 'Stop tunnel', 'action': f'{control} research stop'},
                           'dsh.research.logs': {'label': 'Logs', 'action': f'{control} research logs'},
-                          'dsh.research.login': {'label': 'Enter login token', 'action': f'{control} research login'}})
+                          'dsh.research.login': {'label': 'Enter login token', 'action': f'{control} research login'},
+                          'dsh.research.stop-service': {'label': 'Stop DSH service',
+                                                        'action': f'{control} research stop-service'},
+                          'dsh.research.service-logs': {'label': 'Service logs',
+                                                        'action': f'{control} research service-logs'}})
 
     def test_jsonc_merge_preserves_unrelated_strings_and_comments(self):
         original = '''{
@@ -719,6 +775,324 @@ class HelperTests(unittest.TestCase):
             with patch.dict('os.environ', {'HOME': str(home)}), patch.object(control, 'notify'), patch('sys.argv', ['dsh-control', 'research', 'update']):
                 with self.assertRaises(RuntimeError):
                     control.main()
+
+
+class RemoteServiceTests(unittest.TestCase):
+    """SVC-002/SVC-003/SVC-004/SEC-005/TEST-003 — remote lifecycle against faked SSH.
+
+    No real network: subprocess.run is patched inside the loaded dsh-control
+    module (SEC-005's exec primitive is the only SSH path, so faking it fakes
+    everything). Recorded ssh calls decode back to remote argv lists.
+    """
+
+    def control(self, home):
+        install.apply_plan(install.build_plan(home, configuration(home)))
+        return helper('dsh-control')
+
+    def responder(self, script_results, calls):
+        """Fake subprocess.run: match the decoded remote script, record everything."""
+        def run(command, **kwargs):
+            calls.append((list(command), kwargs))
+            remote = shlex.split(shlex.split(command[6])[2])
+            for pattern, (status, stdout) in script_results.items():
+                if pattern in ' '.join(remote):
+                    return subprocess.CompletedProcess(command, status, stdout=stdout, stderr='denied-by-policy')
+            raise AssertionError('unmatched remote command: ' + ' '.join(remote))
+        return run
+
+    def remotes(self, calls):
+        """Decoded remote argv lists, in call order."""
+        return [shlex.split(shlex.split(command[6])[2]) for command, _ in calls]
+
+    HAPPY = {'command -v npx': (0, '/home/u/.nvm/versions/node/v22/bin/npx\n'),
+             'printf %s': (0, '/home/u/bin:/usr/bin'),
+             'id -un': (0, 'research-user\n'),
+             'show-user': (0, 'Linger=yes\n'),
+             'is-active': (1, ''),
+             'systemctl --user stop': (0, ''),
+             'systemd-run': (0, 'Running as unit: dsh-research.service\n')}
+
+    def test_service_start_builds_exact_systemd_run_after_stop(self):
+        """SVC-002/D-009 — probe, PATH, linger, residue stop, then fresh systemd-run."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            control = self.control(home)
+            service = targets(configuration(home))['research']['service']
+            calls = []
+            with patch.object(control.subprocess, 'run', side_effect=self.responder(dict(self.HAPPY), calls)):
+                control._service_start('GPU Research', 'research-server', service, 'dsh-research.service')
+            ssh_calls = [call for call in calls if call[0][:2] == ['ssh', '-o']]
+            self.assertTrue(ssh_calls, 'every exec must go through ssh')
+            for command, kwargs in calls:
+                self.assertEqual(command[:6], ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'research-server'])
+                self.assertTrue(kwargs['capture_output'] and kwargs['text'] and kwargs['timeout'] == 30)
+            remotes = self.remotes(calls)
+            self.assertEqual(remotes[0], ['bash', '-lc', 'command -v npx'])
+            self.assertEqual(remotes[2], ['id', '-un'])
+            self.assertEqual(remotes[3], ['loginctl', 'show-user', 'research-user', '-p', 'Linger'])
+            self.assertEqual(remotes[4], ['systemctl', '--user', 'is-active', '--quiet', 'dsh-research.service'])
+            # Residue clear runs BEFORE systemd-run, and its result is ignored (D-009).
+            stop_at = next(i for i, remote in enumerate(remotes) if remote[:3] == ['systemctl', '--user', 'stop'])
+            run_at = next(i for i, remote in enumerate(remotes) if remote[0] == 'systemd-run')
+            self.assertLess(stop_at, run_at)
+            started = remotes[run_at]
+            self.assertEqual(started[:3], ['systemd-run', '--user', '--unit=dsh-research'])
+            self.assertIn('--collect', started)
+            self.assertIn('--description=DeepSeek Harness (GPU Research)', started)
+            self.assertIn('--property=Restart=on-failure', started)
+            self.assertIn('--property=RestartSec=5s', started)
+            self.assertIn('--property=KillMode=control-group', started)
+            self.assertIn('--setenv=PATH=/home/u/bin:/usr/bin', started)
+            self.assertIn('--setenv=DSH_TELEMETRY_DISABLED=1', started)
+            self.assertIn('--working-directory=/srv/research', started)
+            self.assertEqual(started[-10:], ['npx', '--offline', '--yes', '@deepseek-ai/dsh', 'web',
+                                             '--host', '127.0.0.1', '--port', '5080', '--no-open'])
+
+    def test_service_start_active_service_is_not_restarted(self):
+        """SVC-002 — is-active short-circuit: no stop, no systemd-run."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            control = self.control(home)
+            service = targets(configuration(home))['research']['service']
+            results = dict(self.HAPPY, **{'is-active': (0, '')})
+            calls = []
+            with patch.object(control.subprocess, 'run', side_effect=self.responder(results, calls)):
+                control._service_start('GPU Research', 'research-server', service, 'dsh-research.service')
+            remotes = self.remotes(calls)
+            self.assertFalse([r for r in remotes if r[0] == 'systemd-run'])
+            self.assertFalse([r for r in remotes if r[:3] == ['systemctl', '--user', 'stop']])
+
+    def test_service_start_without_npx_names_the_probe(self):
+        """SVC-002 — a missing prerequisite error says what was probed, not stderr."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            control = self.control(home)
+            service = targets(configuration(home))['research']['service']
+            results = dict(self.HAPPY, **{'command -v npx': (1, '')})
+            calls = []
+            with patch.object(control.subprocess, 'run', side_effect=self.responder(results, calls)):
+                with self.assertRaises(RuntimeError) as caught:
+                    control._service_start('GPU Research', 'research-server', service, 'dsh-research.service')
+            self.assertIn('npx', str(caught.exception))
+            self.assertNotIn('denied-by-policy', str(caught.exception))  # SEC-005
+            self.assertFalse([r for r in self.remotes(calls) if r[0] == 'systemd-run'])
+
+    def test_service_start_reports_unreachable_host_not_missing_npx(self):
+        """SVC-002 — ssh's own exit 255 is a reach failure, never a prerequisite one."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            control = self.control(home)
+            service = targets(configuration(home))['research']['service']
+            # OpenSSH exits 255 for its OWN failures (host down, refused,
+            # BatchMode auth failure) with the remote command never running.
+            results = dict(self.HAPPY, **{'command -v npx': (255, '')})
+            calls = []
+            with patch.object(control.subprocess, 'run', side_effect=self.responder(results, calls)):
+                with self.assertRaises(RuntimeError) as caught:
+                    control._service_start('GPU Research', 'research-server', service, 'dsh-research.service')
+            message = str(caught.exception)
+            self.assertIn('Cannot reach', message)
+            self.assertIn('online', message)
+            self.assertIn('research-server', message)
+            self.assertNotIn('npx', message)  # never blame a prerequisite for SSH
+            # The probe was the only exec; nothing downstream ran.
+            self.assertEqual(len(self.remotes(calls)), 1)
+
+    def test_linger_off_tries_enable_then_names_the_manual_command(self):
+        """SVC-002 — never sudo; on refusal hand the user the exact remote command."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            control = self.control(home)
+            service = targets(configuration(home))['research']['service']
+            results = dict(self.HAPPY, **{'show-user': (0, 'Linger=no\n'), 'enable-linger': (1, '')})
+            calls = []
+            with patch.object(control.subprocess, 'run', side_effect=self.responder(results, calls)):
+                with self.assertRaises(RuntimeError) as caught:
+                    control._service_start('GPU Research', 'research-server', service, 'dsh-research.service')
+            message = str(caught.exception)
+            self.assertIn('loginctl enable-linger', message)
+            self.assertIn('research-server', message)
+            self.assertNotIn('sudo', message)
+            remotes = self.remotes(calls)
+            self.assertIn(['loginctl', 'enable-linger', 'research-user'], remotes)
+            # Nothing beyond the attempted enable ran (SVC-002 order).
+            self.assertFalse([r for r in remotes if r[0] == 'systemd-run'])
+            self.assertFalse([r for r in remotes if r[:3] == ['systemctl', '--user', 'stop']])
+
+    def test_hostile_command_argv_survives_as_quoted_data(self):
+        """SEC-005/TEST-003 — a shell-metacharacter argv element is quoted, never interpolated."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            control = self.control(home)
+            hostile = 'rm -rf / ; echo pwned $(x)'
+            service = {'command': ['npx', '--yes', hostile], 'env': {'A B': "c'd"}, 'workdir': '/w;id',
+                       'unit': 'dsh-research.service'}
+            calls = []
+            with patch.object(control.subprocess, 'run', side_effect=self.responder(dict(self.HAPPY), calls)):
+                control._service_start('GPU Research', 'research-server', service, 'dsh-research.service')
+            started = [r for r in self.remotes(calls) if r[0] == 'systemd-run'][0]
+            self.assertIn(hostile, started)
+            self.assertIn("--setenv=A B=c'd", started)  # one element with a space and a quote inside
+            self.assertIn('--working-directory=/w;id', started)
+            # The ssh script arg is `bash -lc <quoted script>`; inside the
+            # script the element sits within single quotes, and shlex.split of
+            # the script returns the ORIGINAL element (round-trip = data).
+            script = shlex.split([c for c, _ in calls if c[:2] == ['ssh', '-o']][-1][6])[2]
+            self.assertIn("'" + hostile + "'", script)
+            self.assertEqual(shlex.split(script)[-1], hostile)
+
+    def test_ssh_timeout_surfaces_as_actionable_unreachable(self):
+        """SEC-005 — a hung exec yields host/label-only text, never raw stderr."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            control = self.control(home)
+            with patch.object(control.subprocess, 'run', side_effect=subprocess.TimeoutExpired(['ssh'], 30)):
+                with self.assertRaises(RuntimeError) as caught:
+                    control._ssh('research-server', ['systemctl', '--user', 'is-active', '--quiet', 'x'])
+            self.assertIn('research-server', str(caught.exception))
+            self.assertIn('Cannot reach', str(caught.exception))
+
+    def test_managed_start_cascades_service_before_tunnel(self):
+        """SVC-002/D-010 — one Start brings service up FIRST, then the tunnel."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            control = self.control(home)
+            order = []
+            with patch.dict('os.environ', {'HOME': str(home)}), \
+                    patch.object(control, '_service_start', side_effect=lambda *a: order.append('service')), \
+                    patch.object(control, 'active', side_effect=[False, True]), \
+                    patch.object(control, 'listening', return_value=False), \
+                    patch.object(control, 'run', side_effect=lambda *a: order.append('tunnel')), \
+                    patch.object(control, 'ready', return_value=True):
+                control.start('research')
+            self.assertEqual(order, ['service', 'tunnel'])
+
+    def test_unmanaged_start_touches_no_service_and_open_is_plain(self):
+        """TEST-003 regression — unmanaged remotes behave exactly as before."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            control = self.control(home)
+            with patch.dict('os.environ', {'HOME': str(home)}), \
+                    patch.object(control, '_service_start') as service_start, \
+                    patch.object(control.subprocess, 'run') as ssh, \
+                    patch.object(control, 'active', return_value=True), \
+                    patch.object(control, 'ready', return_value=True), \
+                    patch.object(control.subprocess, 'Popen') as popen, \
+                    patch.object(control, 'notify'), \
+                    patch('sys.argv', ['dsh-control', 'development', 'start']):
+                control.main()
+            service_start.assert_not_called()
+            ssh.assert_not_called()  # no _ssh exec happened at all (byte-identical path)
+            with patch.dict('os.environ', {'HOME': str(home)}), \
+                    patch.object(control, 'start') as start, \
+                    patch.object(control, '_journal_token') as journal, \
+                    patch.object(control.subprocess, 'Popen') as popen, \
+                    patch.object(control, 'notify'), \
+                    patch('sys.argv', ['dsh-control', 'development', 'open']):
+                control.main()
+            start.assert_called_once_with('development')
+            journal.assert_not_called()
+            self.assertEqual(popen.call_args.args[0],
+                             [str(home / '.local/bin/dsh-webapp'), 'development', 'http://localhost:4081/'])
+
+    def test_managed_open_uses_journal_token_when_found(self):
+        """SVC-004/SEC-005 — token found: webapp gets the bare token; token in no message."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            control = self.control(home)
+            token = 'JournalTOKENfound123'
+            journal = ('service starting\n'
+                       'dsh web: http://127.0.0.1:5080/?token=OldTOKENrotated000\n'
+                       'info line\n'
+                       f'dsh web: http://localhost:5080/?token={token}\n')
+            results = {'journalctl': (0, journal)}
+            calls = []
+            with patch.dict('os.environ', {'HOME': str(home)}), \
+                    patch.object(control, 'start'), \
+                    patch.object(control.subprocess, 'run', side_effect=self.responder(results, calls)), \
+                    patch.object(control.subprocess, 'Popen') as popen, \
+                    patch.object(control, 'notify') as notify, \
+                    patch('sys.argv', ['dsh-control', 'research', 'open']):
+                control.main()
+            self.assertEqual(popen.call_args.args[0], [str(home / '.local/bin/dsh-webapp'), 'research', token])
+            # LAST matching line wins (fresh process after a restart).
+            self.assertEqual(self.remotes(calls)[0][:7],
+                             ['journalctl', '--user', '-u', 'dsh-research.service', '-n', '200', '--no-pager'])
+            # SEC-005: the token appears in no notification argument.
+            for call in notify.call_args_list:
+                self.assertNotIn(token, ' '.join(str(arg) for arg in call.args))
+                self.assertNotIn(token, ' '.join(str(arg) for arg in call.kwargs.values()))
+
+    def test_managed_open_falls_back_to_plain_url_without_token(self):
+        """SVC-004 — no token line (pre-feature service, rotated journal): today's open."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            control = self.control(home)
+            calls = []
+            results = {'journalctl': (0, 'service up, no login line yet\n')}
+            with patch.dict('os.environ', {'HOME': str(home)}), \
+                    patch.object(control, 'start'), \
+                    patch.object(control.subprocess, 'run', side_effect=self.responder(results, calls)), \
+                    patch.object(control.subprocess, 'Popen') as popen, \
+                    patch.object(control, 'notify'), \
+                    patch('sys.argv', ['dsh-control', 'research', 'open']):
+                control.main()
+            self.assertEqual(popen.call_args.args[0],
+                             [str(home / '.local/bin/dsh-webapp'), 'research', 'http://localhost:4082/'])
+
+    def test_stop_service_and_service_logs_require_a_managed_remote(self):
+        """SVC-003 — refused for local and unmanaged with the exact message."""
+        for target in ('local', 'development'):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as folder:
+                home = Path(folder)
+                control = self.control(home)
+                for action in ('stop-service', 'service-logs'):
+                    with patch.dict('os.environ', {'HOME': str(home)}), \
+                            patch.object(control, 'notify'), \
+                            patch.object(control.subprocess, 'run') as run, \
+                            patch.object(control, 'run') as launch, \
+                            patch('sys.argv', ['dsh-control', target, action]):
+                        with self.assertRaises(RuntimeError) as caught:
+                            control.main()
+                    self.assertEqual(str(caught.exception), 'This target has no managed DSH service.')
+                    run.assert_not_called()
+                    launch.assert_not_called()
+
+    def test_stop_service_stops_only_the_transient_unit_and_notifies(self):
+        """SVC-003/D-010 — SSH systemctl stop of dsh-<id>.service, tunnel untouched."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            control = self.control(home)
+            calls = []
+            with patch.dict('os.environ', {'HOME': str(home)}), \
+                    patch.object(control.subprocess, 'run',
+                                 side_effect=self.responder({'systemctl --user stop': (0, '')}, calls)), \
+                    patch.object(control, 'notify') as notify, \
+                    patch('sys.argv', ['dsh-control', 'research', 'stop-service']):
+                control.main()
+            self.assertEqual(self.remotes(calls), [['systemctl', '--user', 'stop', 'dsh-research.service']])
+            self.assertEqual(notify.call_args.args[0], 'GPU Research DSH service stopped.')
+
+    def test_service_logs_launches_terminal_following_the_journal(self):
+        """SVC-003 — terminal running ssh -t journalctl; the remote part is ONE bare arg."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            control = self.control(home)
+            with patch.dict('os.environ', {'HOME': str(home)}), \
+                    patch.object(control, 'run') as launch, \
+                    patch.object(control, 'notify'), \
+                    patch('sys.argv', ['dsh-control', 'research', 'service-logs']):
+                control.main()
+            argv = launch.call_args.args
+            self.assertEqual(argv[:4], ('omarchy-launch-terminal', 'ssh', '-t', 'research-server'))
+            # The journalctl command reaches ssh as a single argument (a
+            # second bare arg would be read by ssh as more hosts/options),
+            # verbatim: ssh sends it to the remote shell, which tokenizes it
+            # there — an outer shell-quote would make the remote bash see one
+            # giant command name (live defect 2026-12-06), so the element
+            # must equal the bare command text exactly.
+            self.assertEqual(len(argv), 5)
+            self.assertEqual(argv[4], 'journalctl --user -u dsh-research.service -n 100 --no-pager -f -o cat')
 
 
 if __name__ == '__main__':
