@@ -88,3 +88,33 @@ runtime schema). A third shared module would widen the installed file set for
 and both comments cite AUTH-003 so the duplication is visible at the site. If
 the logic ever grows a third consumer, extract a module then.
 
+
+## D-009 — Transient remote services via `systemd-run`, config is local truth (2026-12-06)
+
+User call, against the lead's initial instinct to mirror the local persistent
+unit files. The launch command churns (git history: telemetry flag,
+`--offline` added later), and there is no installer on the remote hosts — a
+persistent unit there would silently keep whatever command line the day it was
+written, and keeping it fresh needs a render/compare/rewrite/daemon-reload
+loop we refused to build. A transient `systemd-run --user --collect` run,
+with argv rendered fresh from local `config.json` at every Start, can never
+go stale: "update the remote command" is edit-config + press Start.
+
+**Implies:** SVC-002's start sequence (probe → linger → is-active short-
+circuit → `systemctl --user stop` residue clear → fresh `systemd-run`);
+`Restart=on-failure` + `RestartSec=5s` (explicit Stop stays stopped); no
+remote unit files and no remote state this project owns; PATH/`npx` resolved
+once via `bash -lc` so nvm/mise environments work in the non-interactive
+service context; accepted costs — transient units vanish on remote reboot
+(menu Start recreates) and `--collect` unloads dead units (journal keeps the
+entries; `LoadState=not-found` is handled as residue).
+
+## D-010 — Tunnel rows stay tunnel-scoped; service gets its own rows (2026-12-06)
+
+User choice of "cascade Start, explicit service rows". **Start** on a managed
+remote is the cascade (service then tunnel) because starting is additive.
+**Stop** stops only the tunnel: a remote DSH may have other users, and one
+accidental menu click must not kill their session. **Stop DSH service** and
+**Service logs** are separate explicit rows (SVC-003). Enable/Disable at
+login remain tunnel-scoped, consistent with the transient-service stance
+(D-009): there is no enabled service on the remote to toggle.

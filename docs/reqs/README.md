@@ -13,6 +13,7 @@ tests, run and green the same day). `003` is new work.
 | `OVL-` | purpose, actors, scope | [001-overview.md](001-overview.md) |
 | `MENU-`, `TUN-`, `LOCAL-`, `INSTALL-`, `UI-` | targets, menu rows, service controls, installer, browser identity | [002-targets-menu-and-controls.md](002-targets-menu-and-controls.md) |
 | `AUTH-` | DSH login tokens and browser authentication | [003-login-tokens.md](003-login-tokens.md) |
+| `SVC-` | starting DSH on remote targets (managed services) | [004-remote-dsh-service.md](004-remote-dsh-service.md) |
 | `TEST-`, `SEC-` | proof and secrecy obligations | each area file |
 
 ## Status legend
