@@ -292,3 +292,7 @@ node --check labels/targets.js
 ```
 
 Tests cover config validation, legacy migration, multiple targets, independent controls, applied-state isolation, JSONC preservation, service cleanup, active-only restart, port swaps, backups, and unchanged reinstalls.
+
+## License
+
+Released under the [MIT License](LICENSE).
