@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 *.bak.*
 .DS_Store
+/docs/tasks/
 /README_LOCAL.md
 /config.json
 /config.local.json
