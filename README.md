@@ -146,6 +146,28 @@ A remote **with** the block is *managed*: its submenu gains **Stop DSH service**
 
 Why transient: the menu starts DSH on managed remotes as a *transient* systemd user service (`systemd-run --user`) rendered fresh from your local config at every Start — no unit files or sync machinery live on the remote, so editing the config and pressing Start is the entire "update the remote command" workflow. The accepted cost: transient services do not survive a remote reboot; the next menu Start recreates the service from current config. Restarting because DSH itself crashed is handled by the service itself (on-failure, every 5 seconds).
 
+#### Remote host prerequisites (managed remotes)
+
+Before using a remote with `dsh_service`, make sure the remote host satisfies these checks:
+
+1. **Key-based SSH and user systemd:** `ssh -o BatchMode=yes YOUR_ALIAS 'systemctl --user is-system-running'` succeeds without prompts (`running` or `degraded`) and `systemd-run` is available.
+2. **`npx` available in a non-interactive `bash` login shell:** `dsh-control` probes `npx` and captures `PATH` via `bash -lc` on the remote. Verify with:
+
+   ```bash
+   ssh YOUR_ALIAS 'bash -lc "command -v npx"'
+   ```
+
+   If your remote uses `zsh` or activates `mise`/`nvm`/`fnm` only in `~/.zshrc` or `~/.bashrc` (which exits early for non-interactive shells on Debian/Ubuntu), `bash -lc` will not see `npx`. Expose the shims or Node `bin` directory in `~/.profile` (or `~/.bash_profile` if that exists), for example for `mise`:
+
+   ```sh
+   if [ -d "$HOME/.local/share/mise/shims" ]; then
+       PATH="$HOME/.local/share/mise/shims:$PATH"
+   fi
+   ```
+
+3. **Cached DSH package (default offline command):** run `npx --yes @deepseek-ai/dsh web --help` once on the remote so the npm cache is populated before `--offline` starts use it.
+4. **User lingering enabled:** lingering (`loginctl enable-linger $(whoami)`) keeps the remote user's systemd manager alive when no SSH sessions are open, so the transient `dsh-<ID>.service` survives SSH logout and tunnel stops. `dsh-control` attempts to enable linger automatically; if polkit refuses over non-interactive SSH, run `loginctl enable-linger $(whoami)` once on the remote in a terminal.
+
 ### SSH setup
 
 Configure each alias in `~/.ssh/config`, for example:
@@ -302,8 +324,9 @@ The installer validates every generated unit before synchronizing services. It e
 - **Config rejected:** use strict JSON and check the field/target named in the error. Unknown fields often indicate a typo. The existing applied installation stays in use.
 - **Port already in use:** stop any manually started process using it, or choose another port and reinstall. DSH Menu does not take over unrelated processes.
 - **Remote connection fails:** try `ssh YOUR_ALIAS` in a terminal and resolve authentication or host-key issues.
-- **Tunnel active but Open times out:** confirm remote DSH listens on the configured remote port. Each tunnel start logs its local and remote ports; beyond that, tunnel logs contain SSH errors, not remote DSH logs.
+- **Tunnel active but Open times out:** confirm remote DSH listens on the configured remote port. If you expect DSH Menu to start DSH on that host automatically, check that the remote has `"dsh_service": {}` in `~/.config/dsh-menu/config.json` and that you ran `python3 install.py` after editing it. Each tunnel start logs its local and remote ports; beyond that, tunnel logs contain SSH errors, not remote DSH logs.
 - **Remote login required:** use that submenu's **Enter login token** with the login token DSH printed on that server, or `dsh-control TARGET login` in a terminal. On a managed remote, **Open webapp** finds the token on its own.
+- **Managed remote Start says `npx` was not found:** `dsh-control` checks `bash -lc "command -v npx"` on the remote. If Node/npm comes from `mise`, `nvm`, or `zsh` init files, add its shims or `bin` directory to `~/.profile` (or `~/.bash_profile`) on the remote and re-test `ssh YOUR_ALIAS 'bash -lc "command -v npx"'`.
 - **Managed remote Start refuses about lingering:** run `loginctl enable-linger $(whoami)` once on that host in a terminal, then Start again.
 - **Local startup fails:** inspect Logs; restore the npm cache with `python3 install.py --prepare-dsh` if needed.
 - **Repeated failures:** fix the cause, then use `systemctl --user reset-failed dsh-tunnel-<ID>.service` or `dsh-local.service` before retrying.
