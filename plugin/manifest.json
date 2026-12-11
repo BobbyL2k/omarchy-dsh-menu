@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "dsh-menu.panel",
+  "name": "DeepSeek Harness",
+  "version": "1.0.0",
+  "author": "dsh-menu",
+  "license": "MIT",
+  "description": "Live DeepSeek Harness control center in the Omarchy bar: status, one-click open, tunnel/service toggles, inline token login, logs, and updates.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "DeepSeek Harness",
+    "description": "Manage local and remote DeepSeek Harness targets, tunnels, logins, and logs.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 10
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 3,
+        "max": 300,
+        "step": 1,
+        "defaultValue": 10
+      }
+    ]
+  }
+}

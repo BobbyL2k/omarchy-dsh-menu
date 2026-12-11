@@ -34,7 +34,19 @@ python3 install.py --dry-run
 python3 install.py --prepare-dsh
 ```
 
-`--prepare-dsh` downloads/prepares DSH through npm and requires network access. Later service starts use the npm cache in offline mode. Installation leaves new targets stopped and does not enable login autostart.
+`--prepare-dsh` downloads/prepares DSH through npm and requires network access. Later service starts use the npm cache in offline mode. Installation leaves new targets stopped and does not enable login autostart. Pass `--no-plugin` to skip the Omarchy shell bar plugin, or `--no-menu` to skip the Omarchy menu entries.
+
+### Shell plugin (status bar widget & panel)
+
+By default, `install.py` installs the `dsh-menu.panel` Omarchy shell plugin to `~/.config/omarchy/plugins/dsh-menu.panel/`. Add it to your bar once:
+
+```bash
+omarchy bar put dsh-menu.panel --section right
+```
+
+Left-click the bar icon (or run `omarchy-shell dsh-menu.panel toggle`) to open the live control panel: view running/stopped status per target, click any row to open its webapp, flip the toggle switch to start/stop services or tunnels, and expand a target (`Space` or chevron) for Logs, At Login, inline masked token login for remotes, or Local DSH updates. Right-clicking the bar icon quick-opens the active target; middle-clicking refreshes status.
+
+### Omarchy menu
 
 Open **Win + Space → DeepSeek Harness**, or run:
 

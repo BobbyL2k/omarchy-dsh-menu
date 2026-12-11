@@ -1095,5 +1095,46 @@ class RemoteServiceTests(unittest.TestCase):
             self.assertEqual(argv[4], 'journalctl --user -u dsh-research.service -n 100 --no-pager -f -o cat')
 
 
+class ShellPluginTest(unittest.TestCase):
+    def test_build_plan_includes_shell_plugin_and_makes_bridge_executable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            settings = install.normalize({'npx': '/usr/bin/npx'}, home)
+            plan = install.build_plan(home, settings)
+            plugin_dir = home / '.config/omarchy/plugins' / install.PLUGIN_ID
+            for rel in install.PLUGIN_FILES:
+                self.assertIn(plugin_dir / rel, plan)
+            install.apply_plan(plan)
+            bridge = plugin_dir / 'dsh_bridge.py'
+            self.assertEqual(bridge.stat().st_mode & 0o777, 0o755)
+
+    def test_build_plan_can_skip_plugin_or_menu_independently(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            settings = install.normalize({'npx': '/usr/bin/npx'}, home)
+            plugin_dir = home / '.config/omarchy/plugins' / install.PLUGIN_ID
+            menu_path = home / '.config/omarchy/extensions/omarchy-menu.jsonc'
+
+            no_plugin = install.build_plan(home, settings, include_plugin=False)
+            self.assertIn(menu_path, no_plugin)
+            self.assertFalse(any(plugin_dir in p.parents for p in no_plugin))
+
+            no_menu = install.build_plan(home, settings, include_menu=False)
+            self.assertNotIn(menu_path, no_menu)
+            self.assertIn(plugin_dir / 'Panel.qml', no_menu)
+
+    def test_bridge_reduced_token_enforces_loopback_and_control_char_guards(self):
+        spec = importlib.util.spec_from_file_location('dsh_bridge', Path(__file__).resolve().parent / 'plugin/dsh_bridge.py')
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        self.assertEqual(bridge._reduced_token('abc123'), 'abc123')
+        self.assertEqual(bridge._reduced_token('http://localhost:3080/?token=abc123'), 'abc123')
+        self.assertEqual(bridge._reduced_token('http://127.0.0.1:9999/?token=abc123'), 'abc123')
+        self.assertIsNone(bridge._reduced_token('https://localhost:3080/?token=abc123'))
+        self.assertIsNone(bridge._reduced_token('http://example.com/?token=abc123'))
+        self.assertIsNone(bridge._reduced_token('http://localhost:3080/'))
+        self.assertIsNone(bridge._reduced_token('abc\ndef'))
+
+
 if __name__ == '__main__':
     unittest.main()

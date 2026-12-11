@@ -14,6 +14,8 @@ import tempfile
 from dsh_config import config_dir, legacy_config, normalize, read_json, targets
 
 SOURCE = Path(__file__).resolve().parent
+PLUGIN_ID = 'dsh-menu.panel'
+PLUGIN_FILES = ('manifest.json', 'Panel.qml', 'Service.qml', 'DshIcon.qml', 'dsh_bridge.py', 'i18n/en.json')
 
 
 def uncomment(text):
@@ -109,7 +111,7 @@ def menu_entries(home, settings):
     return entries
 
 
-def build_plan(home, settings, source_text=None):
+def build_plan(home, settings, source_text=None, include_menu=True, include_plugin=True):
     extension = home / '.config/omarchy/extensions/omarchy-menu.jsonc'
     original = extension.read_text() if extension.exists() else '{}'
     paths = [str(Path(settings['npx']).parent)]
@@ -127,7 +129,9 @@ def build_plan(home, settings, source_text=None):
     units = home / '.config/systemd/user'
     plan = {config_dir(home) / 'config.json': source_text if source_text is not None else json.dumps(settings, indent=2) + '\n',
             config_dir(home) / 'runtime.json': json.dumps(settings, indent=2) + '\n',
-            extension: update_menu(original, menu_entries(home, settings)), units / 'dsh-local.service': local_unit}
+            units / 'dsh-local.service': local_unit}
+    if include_menu:
+        plan[extension] = update_menu(original, menu_entries(home, settings))
     for target_id, remote in settings['remotes'].items():
         command = ['ssh', '-N', '-T', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=10',
                    '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
@@ -144,6 +148,10 @@ def build_plan(home, settings, source_text=None):
         plan[home / '.local/bin' / name] = (SOURCE / name).read_text()
     for name in ('manifest.json', 'labels.js'):
         plan[home / '.config/dsh-webapps/labels' / name] = (SOURCE / 'labels' / name).read_text()
+    if include_plugin:
+        plugin_dest = home / '.config/omarchy/plugins' / PLUGIN_ID
+        for rel in PLUGIN_FILES:
+            plan[plugin_dest / rel] = (SOURCE / 'plugin' / rel).read_text()
     # Ownership is explicit: removing a remote must not delete unrelated units.
     plan[config_dir(home) / 'installed.json'] = json.dumps({'units': sorted(t['unit'] for t in targets(settings).values())}, indent=2) + '\n'
     return plan
@@ -167,7 +175,7 @@ def apply_plan(plan):
             temporary.unlink(missing_ok=True)
         changed.append(path)
     for path in plan:
-        if path.name in ('dsh-control', 'dsh-webapp'):
+        if path.name in ('dsh-control', 'dsh-webapp', 'dsh_bridge.py'):
             path.chmod(0o755)
     return changed
 
@@ -249,6 +257,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, help='Import settings from a JSON file; later installs use the saved config')
     parser.add_argument('--prepare-dsh', action='store_true', help='Download/prepare DSH via npx (requires network)')
+    parser.add_argument('--no-menu', action='store_true', help='Skip updating the Omarchy menu extension')
+    parser.add_argument('--no-plugin', action='store_true', help='Skip installing the Omarchy shell bar plugin')
     parser.add_argument('--dry-run', action='store_true', help='Validate and preview without writing, downloading, or stopping services')
     args = parser.parse_args()
     home = Path.home()
@@ -260,7 +270,7 @@ def main():
         migrate = legacy_config(raw)
         settings = normalize(raw, home)
         text = source.read_text() if source.exists() and not migrate else None
-        plan = build_plan(home, settings, text)
+        plan = build_plan(home, settings, text, include_menu=not args.no_menu, include_plugin=not args.no_plugin)
         previous = owned_units(home)
         desired, changed, obsolete = service_changes(home, plan, previous)
         missing = [name for name in ('node', 'chromium', 'ssh', 'systemctl', 'systemd-analyze', 'journalctl',
@@ -291,7 +301,13 @@ def main():
         Path(settings['local']['workdir']).mkdir(parents=True, exist_ok=True)
         updated, obsolete, restarted = sync_install(home, plan, migrate)
         print(f'DSH Menu synced: {len(updated)} files updated, {len(obsolete)} obsolete units removed, {len(restarted)} active services refreshed.')
-        print('New targets remain stopped. Open them from Win + Space → DeepSeek Harness.')
+        if not args.no_plugin:
+            plugin_dir = home / '.config/omarchy/plugins' / PLUGIN_ID
+            plugin_updated = any(plugin_dir in path.parents for path in updated)
+            if plugin_updated:
+                print(f'Shell plugin updated in {plugin_dir}. Run `omarchy bar put {PLUGIN_ID} --section right` to add it to the bar, or `omarchy restart shell` to reload QML.')
+        if not args.no_menu:
+            print('New targets remain stopped. Open them from Win + Space → DeepSeek Harness.')
         print('After label/port changes, close all dedicated DSH browser windows and reopen them.')
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f'Installation failed: {exc}\n')
